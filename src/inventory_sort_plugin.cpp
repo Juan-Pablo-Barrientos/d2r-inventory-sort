@@ -36,7 +36,7 @@ static constexpr D2RL::PluginInfo InventorySortPluginInfo {
 	.abiVersion  = D2RL_PLUGIN_ABI_VERSION,
 	.id          = "inventory-sort",
 	.name        = "Inventory Sort",
-	.version     = "0.4.0",
+	.version     = "0.4.1",
 	.author      = "Juan",
 	.description = "Adds buttons to the inventory that sort its items or gather its free space.",
 	.flags       = D2RL::PluginFlags::Client,
@@ -134,7 +134,22 @@ static constexpr int CompactLowEndSpriteResource = 104;
 // different D2RLoader build changes it.
 using SendClientGameplayPacketFn = void(__cdecl*)(const uint8_t* data, uint32_t size) noexcept;
 
-static constexpr uint8_t SendClientGameplayPacketPrologue[] = { 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50 };
+static constexpr uint8_t SendClientGameplayPacketPrologue131[] = { 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50 };
+static constexpr uint8_t SendClientGameplayPacketThunk142[]    = { 0x45, 0x31, 0xC0, 0xE9 };
+static constexpr uint8_t SendClientGameplayPacketImpl142[]     = { 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00 };
+
+static auto IsExpectedSendPacketPrologue(const uint8_t* address) noexcept -> bool {
+	if (std::memcmp(address, SendClientGameplayPacketPrologue131, sizeof(SendClientGameplayPacketPrologue131)) == 0) {
+		return true;
+	}
+	if (std::memcmp(address, SendClientGameplayPacketThunk142, sizeof(SendClientGameplayPacketThunk142)) == 0) {
+		int32_t disp = 0;
+		std::memcpy(&disp, address + 4, sizeof(disp));
+		const uint8_t* target = address + 8 + disp;
+		return std::memcmp(target, SendClientGameplayPacketImpl142, sizeof(SendClientGameplayPacketImpl142)) == 0;
+	}
+	return false;
+}
 
 // D2R client packets, checked against D2Game's handler table in this build.
 static constexpr uint8_t  PacketCursorToGrid = 0x18; // [id][itemId][x][y][page], 17 bytes
@@ -158,7 +173,8 @@ static constexpr uint32_t InventoryGridYByte = 17;
 // use, and searched for if a different build moves them.
 static constexpr uint32_t ItemSizeAfterCode = 158;
 
-static constexpr ULONGLONG MoveTimeoutMs = 2'000;
+static constexpr ULONGLONG MoveTimeoutMs    = 2'000;
+static constexpr ULONGLONG RecoverTimeoutMs = 750;
 
 struct Config {
 	bool showButton = true;
@@ -226,6 +242,13 @@ struct SortJob {
 	int                                 hand    = -1;
 	bool                                waiting = false;
 	ULONGLONG                           sentAt  = 0;
+	// After a refused move, items missing from the grid are put down one at a
+	// time, in case the game still holds one the client no longer shows.
+	bool                                recovering    = false;
+	int                                 recoverNext   = 0;
+	int                                 recoverItem   = -1;
+	int                                 recoverOrder[InventoryPlanner::MaxItems] {};
+	int                                 recoverCount  = 0;
 };
 
 static constexpr int PlanPending = 0;
@@ -780,7 +803,7 @@ static auto ResolveSendPacket() noexcept -> SendClientGameplayPacketFn {
 		plugin->LogError("D2RCore.dll has no SendClientGameplayPacket export. Sorting is disabled.");
 		return nullptr;
 	}
-	if (std::memcmp(address, SendClientGameplayPacketPrologue, sizeof(SendClientGameplayPacketPrologue)) != 0) {
+	if (!IsExpectedSendPacketPrologue(address)) {
 		plugin->LogError("SendClientGameplayPacket changed in this D2RLoader build. Sorting is disabled until the plugin is updated.");
 		return nullptr;
 	}
@@ -884,6 +907,108 @@ static auto MatchesPlan(const Snapshot& now) noexcept -> bool {
 	return true;
 }
 
+// Writes how the inventory differs from the plan, so a refused move can be
+// traced to the items involved.
+static void LogMismatch(const Snapshot& now) noexcept {
+	char code[5];
+	Logf(true, "Expected %d items in the grid and %s on the cursor; the game shows %d and %s (id=%u).", job.count - (job.hand >= 0 ? 1 : 0), job.hand >= 0 ? CodeText(job.items[job.hand].code, code) : "nothing", now.count, now.cursorUsed ? "an item" : "nothing", now.cursorItemId);
+	for (int k = 0; k < job.count; ++k) {
+		int found = -1;
+		for (int index = 0; index < now.count && found < 0; ++index) {
+			found = now.items[index].runtimeId == job.items[k].id ? index : -1;
+		}
+		const bool inPlace = k == job.hand ? found < 0 : (found >= 0 && now.items[found].x == job.x[k] && now.items[found].y == job.y[k]);
+		if (inPlace) {
+			continue;
+		}
+		CodeText(job.items[k].code, code);
+		if (k == job.hand) {
+			Logf(true, "  id=%u (%s): expected on the cursor, found in the grid at %d,%d.", job.items[k].id, code, now.items[found].x, now.items[found].y);
+		} else if (found < 0) {
+			Logf(true, "  id=%u (%s): expected at %d,%d, not in the grid.", job.items[k].id, code, job.x[k], job.y[k]);
+		} else {
+			Logf(true, "  id=%u (%s): expected at %d,%d, found at %d,%d.", job.items[k].id, code, job.x[k], job.y[k], now.items[found].x, now.items[found].y);
+		}
+	}
+}
+
+static auto GridIndex(const Snapshot& now, uint32_t runtimeId) noexcept -> int {
+	for (int index = 0; index < now.count; ++index) {
+		if (now.items[index].runtimeId == runtimeId) {
+			return index;
+		}
+	}
+	return -1;
+}
+
+// Top-left cell of the first free spot that fits a width x height item.
+static auto FindFreeSpot(const Snapshot& now, int width, int height, int* spotX, int* spotY) noexcept -> bool {
+	bool used[MaxGridSide][MaxGridSide] {};
+	for (int index = 0; index < now.count; ++index) {
+		const GridItem& item = now.items[index];
+		for (int cx = item.x; cx < item.x + item.width && cx < MaxGridSide; ++cx) {
+			for (int cy = item.y; cy < item.y + item.height && cy < MaxGridSide; ++cy) {
+				used[cx][cy] = true;
+			}
+		}
+	}
+	for (int x = 0; x + width <= job.columns; ++x) {
+		for (int y = 0; y + height <= job.rows; ++y) {
+			bool free = true;
+			for (int cx = x; cx < x + width && free; ++cx) {
+				for (int cy = y; cy < y + height && free; ++cy) {
+					free = !used[cx][cy];
+				}
+			}
+			if (free) {
+				*spotX = x, *spotY = y;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// Lists the items that are neither in the grid nor on the client's cursor, the
+// one the plan expects on the cursor first. The game can hold at most one.
+static void StartRecovery(const Snapshot& now) noexcept {
+	job.recovering   = true;
+	job.recoverNext  = 0;
+	job.recoverItem  = -1;
+	job.recoverCount = 0;
+	const auto missing = [&](int k) noexcept -> bool {
+		return GridIndex(now, job.items[k].id) < 0 && !(now.cursorUsed && now.cursorItemId == job.items[k].id);
+	};
+	if (job.hand >= 0 && missing(job.hand)) {
+		job.recoverOrder[job.recoverCount++] = job.hand;
+	}
+	for (int k = 0; k < job.count; ++k) {
+		if (k != job.hand && missing(k)) {
+			job.recoverOrder[job.recoverCount++] = k;
+		}
+	}
+}
+
+// Asks the game to put down the next missing item. The game refuses it unless
+// it holds that item, so this changes nothing when it holds none.
+static auto SendRecovery(const Snapshot& now) noexcept -> bool {
+	char code[5];
+	while (job.recoverNext < job.recoverCount) {
+		const int k = job.recoverOrder[job.recoverNext++];
+		int       x = 0, y = 0;
+		if (!FindFreeSpot(now, job.items[k].width, job.items[k].height, &x, &y)) {
+			Logf(true, "No free spot to put down id=%u (%s).", job.items[k].id, CodeText(job.items[k].code, code));
+			continue;
+		}
+		Logf(false, "Putting down id=%u (%s) at %d,%d in case the game still holds it.", job.items[k].id, CodeText(job.items[k].code, code), x, y);
+		SendGridPacket(PacketCursorToGrid, job.items[k].id, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+		job.recoverItem = k;
+		job.sentAt      = GetTickCount64();
+		return true;
+	}
+	return false;
+}
+
 static void Finish(bool success, const char* reason = nullptr) noexcept {
 	if (success) {
 		Tellf(false, job.mode == SortMode::Compact ? "Inventory compacted (%zu moves)." : "Inventory sorted (%zu moves).", job.moves.size());
@@ -901,17 +1026,18 @@ static void SendNextMove() noexcept {
 	const InventoryPlanner::Move& move = job.moves[job.next++];
 	const int                     k    = move.item;
 	const uint32_t                id   = job.items[k].id;
+	char                          code[5], otherCode[5];
 	switch (move.kind) {
 	case MoveKind::Pick:
 		if (config.logMoves) {
-			Logf(false, "Pick up id=%u at %d,%d.", id, job.x[k], job.y[k]);
+			Logf(false, "Pick up id=%u (%s) at %d,%d.", id, CodeText(job.items[k].code, code), job.x[k], job.y[k]);
 		}
 		SendGridPacket(PacketGridToCursor, id, static_cast<uint32_t>(job.x[k]), static_cast<uint32_t>(job.y[k]));
 		job.hand = k;
 		break;
 	case MoveKind::Place:
 		if (config.logMoves) {
-			Logf(false, "Place id=%u at %d,%d.", id, move.x, move.y);
+			Logf(false, "Place id=%u (%s) at %d,%d.", id, CodeText(job.items[k].code, code), move.x, move.y);
 		}
 		SendGridPacket(PacketCursorToGrid, id, move.x, move.y);
 		job.x[k] = move.x, job.y[k] = move.y, job.hand = -1;
@@ -919,7 +1045,7 @@ static void SendNextMove() noexcept {
 	case MoveKind::Swap: {
 		const int other = move.other;
 		if (config.logMoves) {
-			Logf(false, "Swap id=%u into %d,%d for id=%u.", id, move.x, move.y, job.items[other].id);
+			Logf(false, "Swap id=%u (%s) into %d,%d for id=%u (%s) at %d,%d.", id, CodeText(job.items[k].code, code), move.x, move.y, job.items[other].id, CodeText(job.items[other].code, otherCode), job.x[other], job.y[other]);
 		}
 		SendSwapPacket(id, job.items[other].id, job.x[other], job.y[other], move.x, move.y);
 		job.x[k] = move.x, job.y[k] = move.y, job.hand = other;
@@ -974,14 +1100,27 @@ static void __cdecl Tick(const D2RL::PluginContext* context, void*) noexcept {
 		Finish(false, "the character is no longer available.");
 		return;
 	}
-	if (!MatchesPlan(scratch)) {
+	if (job.recovering) {
+		if (job.recoverItem >= 0 && GridIndex(scratch, job.items[job.recoverItem].id) >= 0) {
+			Finish(false, "the game did not accept a move. The item it still held is back in the inventory.");
+			return;
+		}
+		if (GetTickCount64() - job.sentAt > RecoverTimeoutMs && !SendRecovery(scratch)) {
+			Finish(false, scratch.cursorUsed ? "the game did not accept a move. Put down the item on the cursor." : "the game did not accept a move. If items can't be clicked, save and exit, then rejoin.");
+			return;
+		}
+	} else if (!MatchesPlan(scratch)) {
 		if (!job.waiting) {
 			Finish(false, scratch.cursorUsed ? "the inventory changed while sorting. Put down the item on the cursor." : "the inventory changed while sorting.");
 			return;
 		}
 		if (GetTickCount64() - job.sentAt > MoveTimeoutMs) {
-			Finish(false, scratch.cursorUsed ? "the game did not accept a move. Put down the item on the cursor." : "the game did not accept a move.");
-			return;
+			LogMismatch(scratch);
+			StartRecovery(scratch);
+			if (!SendRecovery(scratch)) {
+				Finish(false, scratch.cursorUsed ? "the game did not accept a move. Put down the item on the cursor." : "the game did not accept a move. If items can't be clicked, save and exit, then rejoin.");
+				return;
+			}
 		}
 	} else {
 		job.waiting = false;
@@ -1046,8 +1185,9 @@ static void StartSort(const D2RL::PluginContext* context, SortMode mode) noexcep
 	job.rows    = rows;
 	job.count   = scratch.count;
 	job.next    = 0;
-	job.hand    = -1;
-	job.waiting = false;
+	job.hand       = -1;
+	job.waiting    = false;
+	job.recovering = false;
 	job.moves.clear();
 	for (int index = 0; index < scratch.count; ++index) {
 		const GridItem& item = scratch.items[index];
